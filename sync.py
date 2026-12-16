@@ -44,6 +44,24 @@ LETTER_GROUPS = [
 AVG_TRACK_BYTES = 7_500_000   # ~7.5 MB: 3 min at 320 kbps
 BYTES_PER_SEC   = 40_000      # 320 kbps
 
+UNAVAILABLE_NAME = ".unavailable"
+# yt-dlp error lines: "ERROR: [youtube] <id>: <message>"
+_ERROR_RE = re.compile(r"ERROR: \[\w+\] ([A-Za-z0-9_-]{6,}): (.+)")
+# Messages that mean the video is permanently gone (don't retry next sync).
+# Transient failures (timeouts, HTTP 5xx, "Giving up after N retries") are
+# intentionally NOT listed here, so they keep being retried.
+_UNAVAILABLE_PATTERNS = (
+    "video unavailable",
+    "this video is not available",
+    "private video",
+    "video has been removed",
+    "account associated with this video has been terminated",
+    "members-only",
+    "members only",
+    "is not available in your country",
+    "removed for violating",
+)
+
 
 # ── JS runtime ────────────────────────────────────────────────────────────────
 
@@ -341,7 +359,7 @@ def _get_artist_data(ytm, item):
     tracks = [
         {"videoId": t["videoId"], "title": t["title"], "duration_seconds": t.get("duration_seconds")}
         for t in raw_tracks
-        if t.get("videoId")
+        if t.get("videoId") and t.get("isAvailable", True)
     ]
 
     cache[item["id"]] = {"cached_at": time.time(), "tracks": tracks, "songs_playlist_id": songs_browse_id}
@@ -368,7 +386,7 @@ def get_tracks(ytm, item):
     result = [
         {"videoId": t["videoId"], "title": t["title"], "duration_seconds": t.get("duration_seconds")}
         for t in tracks
-        if t.get("videoId")
+        if t.get("videoId") and t.get("isAvailable", True)
     ]
 
     cache[item["id"]] = {"cached_at": time.time(), "tracks": result}
@@ -419,7 +437,65 @@ def save_index(music_dir, index):
 
 # ── Download ───────────────────────────────────────────────────────────────────
 
-def run_download(url, item_folder, item_type, music_dir, ytdlp, cookie_path):
+def _run_and_capture(cmd):
+    """Run a command, stream its combined output to the terminal in real time
+    (preserving yt-dlp's carriage-return progress), and return the captured text."""
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    out_fd = sys.stdout.fileno()
+    captured = bytearray()
+    try:
+        while True:
+            chunk = os.read(proc.stdout.fileno(), 4096)
+            if not chunk:
+                break
+            os.write(out_fd, chunk)
+            captured.extend(chunk)
+    finally:
+        proc.stdout.close()
+        proc.wait()
+    return captured.decode("utf-8", errors="replace")
+
+
+def _parse_unavailable(output):
+    """Extract video IDs that failed with a permanent 'unavailable' error."""
+    found = set()
+    for match in _ERROR_RE.finditer(output):
+        vid, msg = match.group(1), match.group(2).lower()
+        if any(pat in msg for pat in _UNAVAILABLE_PATTERNS):
+            found.add(vid)
+    return found
+
+
+def _load_unavailable(item_folder):
+    path = item_folder / UNAVAILABLE_NAME
+    if path.exists():
+        return {l.strip() for l in path.read_text(encoding="utf-8").splitlines() if l.strip()}
+    return set()
+
+
+def _save_unavailable(item_folder, ids):
+    path = item_folder / UNAVAILABLE_NAME
+    if ids:
+        path.write_text("\n".join(sorted(ids)) + "\n", encoding="utf-8")
+    elif path.exists():
+        path.unlink()
+
+
+def _add_to_archive(item_folder, ids):
+    """Append video IDs to the yt-dlp archive so they are skipped on download."""
+    if not ids:
+        return
+    archive = item_folder / ".archive"
+    existing = set()
+    if archive.exists():
+        existing = {l.strip() for l in archive.read_text(encoding="utf-8").splitlines() if l.strip()}
+    new_lines = [f"youtube {vid}" for vid in ids if f"youtube {vid}" not in existing]
+    if new_lines:
+        with open(archive, "a", encoding="utf-8") as f:
+            f.write("\n".join(new_lines) + "\n")
+
+
+def run_download(url, item_folder, item_type, music_dir, ytdlp, cookie_path, known_unavailable=None):
     if item_type == "playlist":
         output_template = str(
             item_folder
@@ -437,6 +513,10 @@ def run_download(url, item_folder, item_type, music_dir, ytdlp, cookie_path):
         )
 
     archive = item_folder / ".archive"
+
+    # Seed known-unavailable IDs into the archive so yt-dlp skips them entirely.
+    if known_unavailable:
+        _add_to_archive(item_folder, known_unavailable)
 
     track_file = tempfile.mktemp(suffix=".txt")
 
@@ -460,7 +540,11 @@ def run_download(url, item_folder, item_type, music_dir, ytdlp, cookie_path):
         url,
     ]
 
-    subprocess.run(cmd)
+    output = _run_and_capture(cmd)
+
+    newly_unavailable = _parse_unavailable(output)
+    if newly_unavailable:
+        _add_to_archive(item_folder, newly_unavailable)
 
     new_tracks = {}
     if os.path.exists(track_file):
@@ -475,7 +559,7 @@ def run_download(url, item_folder, item_type, music_dir, ytdlp, cookie_path):
                 new_tracks[video_id] = rel
         os.unlink(track_file)
 
-    return new_tracks
+    return new_tracks, newly_unavailable
 
 
 # ── M3U ───────────────────────────────────────────────────────────────────────
@@ -779,14 +863,27 @@ def sync_one(item, music_dir, ytdlp, ytm, index, cookie_path):
         dl_url = f"https://music.youtube.com/channel/{channel_id}"
     else:
         dl_url = download_url(item)
-    new_tracks = run_download(dl_url, idir, item["type"], music_dir, ytdlp, cookie_path)
+    # Permanently-unavailable IDs recorded on previous runs (these may not even
+    # appear in the API track list, so they are NOT pruned by current_ids).
+    unavailable = _load_unavailable(idir)
+    new_tracks, newly_unavailable = run_download(
+        dl_url, idir, item["type"], music_dir, ytdlp, cookie_path, known_unavailable=unavailable
+    )
     if new_tracks:
         item_index.update(new_tracks)
         console.print(f"New downloads: [green]{len(new_tracks)}[/green]")
     else:
         console.print("No new tracks.")
 
-    # Remove from archive any videoIds not in the index so they get re-downloaded next sync
+    # Track permanently-unavailable videos so we never retry them next sync.
+    newly_unavailable -= set(item_index.keys())  # in case one slipped through
+    unavailable = unavailable | newly_unavailable
+    _save_unavailable(idir, unavailable)
+    if newly_unavailable:
+        console.print(f"[dim]{len(newly_unavailable)} unavailable track(s) recorded — won't retry.[/dim]")
+
+    # Remove from archive any videoIds not in the index so they get re-downloaded
+    # next sync — except the permanently-unavailable ones, which stay archived.
     archive = idir / ".archive"
     if archive.exists():
         archived_ids = set()
@@ -794,7 +891,7 @@ def sync_one(item, music_dir, ytdlp, ytm, index, cookie_path):
             parts = line.strip().split()
             if len(parts) == 2 and parts[0] == "youtube":
                 archived_ids.add(parts[1])
-        unindexed = archived_ids - set(item_index.keys())
+        unindexed = archived_ids - set(item_index.keys()) - unavailable
         if unindexed:
             _remove_from_archive(idir, unindexed)
             console.print(f"[yellow]{len(unindexed)}[/yellow] track(s) in archive but not indexed — queued for re-download.")
@@ -892,7 +989,7 @@ def main():
                     updated = []
                     for item in synced:
                         updated.append(sync_one(item, music_dir, ytdlp, ytm, index, cookie_path=cookie_path))
-                    save_index(music_dir, index)
+                        save_index(music_dir, index)
                     save_synced(music_dir, updated)
                     console.print("\n[bold green]Sync complete.[/bold green]")
                 finally:
